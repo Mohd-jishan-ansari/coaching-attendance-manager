@@ -1,0 +1,124 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin(instituteId) {
+      return isSignedIn() && request.auth.uid == instituteId;
+    }
+
+    function studentLink() {
+      return get(/databases/$(database)/documents/student_accounts/$(request.auth.uid)).data;
+    }
+
+    function hasStudentLink() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/student_accounts/$(request.auth.uid));
+    }
+
+    function isStudentOf(instituteId) {
+      return hasStudentLink() && studentLink().institute_id == instituteId;
+    }
+
+    function isOwnStudent(instituteId, studentId) {
+      return isStudentOf(instituteId) && string(studentLink().student_id) == string(studentId);
+    }
+
+    // Maps 6-char public institute codes to owner UID.
+    match /institute_codes/{code} {
+      allow get: if isSignedIn();
+      allow create: if isSignedIn() && request.resource.data.institute_id == request.auth.uid;
+      allow update: if isSignedIn() && resource.data.institute_id == request.auth.uid;
+      allow delete: if false;
+    }
+
+    // Maps student Firebase Auth UID to their coaching institute & numeric student_id.
+    match /student_accounts/{studentUid} {
+      allow get: if isSignedIn() && (
+        request.auth.uid == studentUid ||
+        (resource != null && resource.data.institute_id == request.auth.uid)
+      );
+      allow create: if isSignedIn() && request.resource.data.institute_id == request.auth.uid;
+      allow update, delete: if isSignedIn() && resource.data.institute_id == request.auth.uid;
+    }
+
+    // Per-institute isolated data.
+    match /institutes/{instituteId} {
+      allow read: if isAdmin(instituteId) || isStudentOf(instituteId);
+      allow create, update: if isAdmin(instituteId);
+      allow delete: if false;
+
+      match /batches/{batchId} {
+        allow read: if isAdmin(instituteId) || isStudentOf(instituteId);
+        allow write: if isAdmin(instituteId);
+      }
+
+      match /students/{studentId} {
+        allow read: if isAdmin(instituteId) || isOwnStudent(instituteId, studentId);
+        allow write: if isAdmin(instituteId);
+      }
+
+      match /holidays/{holidayId} {
+        allow read: if isAdmin(instituteId) || isStudentOf(instituteId);
+        allow write: if isAdmin(instituteId);
+      }
+
+      // Attendance is ADMIN-WRITE ONLY. Students can never confirm their own attendance.
+      match /attendance/{docId} {
+        allow get: if isAdmin(instituteId) || (
+          isStudentOf(instituteId) &&
+          (
+            (resource != null && string(resource.data.student_id) == string(studentLink().student_id)) ||
+            docId.matches('^' + string(studentLink().student_id) + '_.*')
+          )
+        );
+        allow list: if isAdmin(instituteId) || (
+          isStudentOf(instituteId) &&
+          string(resource.data.student_id) == string(studentLink().student_id)
+        );
+        allow write: if isAdmin(instituteId);
+      }
+
+      // Attendance Requests: student can ONLY submit/edit their own PENDING request.
+      match /attendance_requests/{docId} {
+        allow read: if isAdmin(instituteId) || (
+          isStudentOf(instituteId) &&
+          (
+            (resource != null && string(resource.data.student_id) == string(studentLink().student_id)) ||
+            docId.matches('^' + string(studentLink().student_id) + '_.*')
+          )
+        );
+        allow create: if isAdmin(instituteId) || (
+          isStudentOf(instituteId) &&
+          docId == string(studentLink().student_id) + '_' + request.resource.data.date &&
+          string(request.resource.data.student_id) == string(studentLink().student_id) &&
+          request.resource.data.status == 'pending' &&
+          request.resource.data.requested_status in ['present', 'late'] &&
+          request.resource.data.confirmed_status == null
+        );
+        allow update: if isAdmin(instituteId) || (
+          isStudentOf(instituteId) &&
+          docId == string(studentLink().student_id) + '_' + request.resource.data.date &&
+          string(request.resource.data.student_id) == string(studentLink().student_id) &&
+          resource.data.status in ['pending', 'rejected'] &&
+          request.resource.data.status == 'pending' &&
+          request.resource.data.requested_status in ['present', 'late'] &&
+          request.resource.data.confirmed_status == null
+        );
+        allow delete: if isAdmin(instituteId);
+      }
+
+      // Fees: READ-ONLY for student, full write for admin.
+      match /fees/{feeId} {
+        allow read: if isAdmin(instituteId) || (
+          isStudentOf(instituteId) &&
+          string(resource.data.student_id) == string(studentLink().student_id)
+        );
+        allow write: if isAdmin(instituteId);
+      }
+    }
+  }
+}
